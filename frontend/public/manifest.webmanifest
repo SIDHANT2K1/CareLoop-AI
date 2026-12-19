@@ -1,0 +1,9 @@
+{
+  "name": "CareLoop AI — Clinical & Recovery Companion",
+  "short_name": "CareLoop AI",
+  "start_url": "/patient",
+  "display": "standalone",
+  "background_color": "#F9FAFB",
+  "theme_color": "#0D9488",
+  "description": "Connected Clinical Triage & Post-Discharge Recovery Companion for Indian Outpatient Clinics"
+}

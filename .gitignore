@@ -1,0 +1,46 @@
+# Secrets, Credentials & Environment Files (NEVER COMMIT)
+.env
+.env.*
+!.env.example
+*credentials*.json
+*service-account*.json
+*client_secret*.json
+*.pem
+*.key
+*.p12
+*.pfx
+oauth_tokens.json
+
+# Python / FastAPI
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local SQLite Databases & Uploaded Test Files
+*.db
+*.sqlite
+*.sqlite3
+uploads/
+local_storage/
+
+# Node / Angular / Stitch CLI
+node_modules/
+.angular/
+.firebase/
+.stitch/
+npm-debug.log*
+
+# OS, Archives & Editor Artifacts
+*.zip
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
