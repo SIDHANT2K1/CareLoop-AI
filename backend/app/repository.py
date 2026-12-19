@@ -753,7 +753,8 @@ class FirestoreRepository:
     def upsert_auth_account(self, data: dict[str, Any]) -> dict[str, Any]:
         norm = data["identifier"].strip().lower()
         ref = self.db.collection("auth_accounts").document(norm)
-        existing = ref.get().to_dict() if ref.exists else {}
+        snap = ref.get()
+        existing = (snap.to_dict() or {}) if snap.exists else {}
         payload = {
             **existing,
             "identifier": norm,
