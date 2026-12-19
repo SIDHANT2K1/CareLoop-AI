@@ -1,0 +1,100 @@
+# CareLoop AI — GitHub-Triggered CI/CD Pipeline (Cloud Build -> Artifact Registry -> Cloud Run & Firebase Hosting)
+# Triggered automatically on push to `main` in https://github.com/SIDHANT2K1/CareLoop-AI.git
+
+substitutions:
+  _REGION: asia-south1
+  _AR_REPO: careloop-repo
+  _SERVICE_NAME: careloop-api
+  _API_SA_NAME: careloop-api-sa
+  _GCS_BUCKET: careloop-ai-518208-careloop-docs-8f4a2c
+  _DEPLOY_HOSTING: "true"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  # 1. Run all 18 API/RBAC/Workflow tests + 18-case Gemini & Prompt-Injection Safety Eval
+  - id: backend-tests-and-safety-eval
+    name: python:3.12-slim
+    dir: backend
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        pip install --no-cache-dir -r requirements.txt
+        pytest -v tests/test_api_workflows.py tests/eval_gemini_safety.py
+        python -m tests.eval_gemini_safety
+
+  # 2. Build & tag backend container image
+  - id: build-backend-image
+    name: gcr.io/cloud-builders/docker
+    waitFor: ["backend-tests-and-safety-eval"]
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE_NAME}:$COMMIT_SHA
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE_NAME}:latest
+      - backend
+
+  # 3. Push container image tags to Artifact Registry
+  - id: push-backend-image
+    name: gcr.io/cloud-builders/docker
+    waitFor: ["build-backend-image"]
+    args:
+      - push
+      - --all-tags
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE_NAME}
+
+  # 4. Deploy stateless FastAPI revision to Cloud Run (scales to zero, least-privilege SA)
+  - id: deploy-cloud-run
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    waitFor: ["push-backend-image"]
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE_NAME}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE_NAME}:$COMMIT_SHA
+      - --region=${_REGION}
+      - --project=$PROJECT_ID
+      - --service-account=${_API_SA_NAME}@$PROJECT_ID.iam.gserviceaccount.com
+      - --min-instances=0
+      - --max-instances=3
+      - --memory=512Mi
+      - --cpu=1
+      - --port=8080
+      - --no-invoker-iam-check
+      - --set-env-vars=APP_ENV=production,DATA_BACKEND=firestore,STORAGE_BACKEND=gcs,ALLOW_DEMO_AUTH=false,GCP_PROJECT_ID=$PROJECT_ID,GCP_REGION=${_REGION},FIRESTORE_DATABASE=(default),FIREBASE_PROJECT_ID=$PROJECT_ID,GCS_BUCKET_NAME=${_GCS_BUCKET},GEMINI_MODEL=gemini-4-hydrogen,CORS_ORIGINS=https://$PROJECT_ID.web.app^,^https://$PROJECT_ID.firebaseapp.com
+      - --update-secrets=SESSION_SECRET=session-secret:latest,GEMINI_API_KEY=gemini-api-key:latest
+      - --quiet
+
+  # 5. Build Angular 19 production PWA bundle
+  - id: build-frontend-pwa
+    name: node:22-slim
+    waitFor: ["backend-tests-and-safety-eval"]
+    dir: frontend
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        npm ci
+        npm run build
+
+  # 6. Deploy Angular PWA to Firebase Hosting (requires roles/firebasehosting.admin on build SA)
+  - id: deploy-firebase-hosting
+    name: node:22-slim
+    waitFor: ["build-frontend-pwa", "deploy-cloud-run"]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_DEPLOY_HOSTING}" = "true" ]; then
+          npx -y firebase-tools@latest deploy --only hosting --project=$PROJECT_ID --non-interactive
+        else
+          echo "Skipping Firebase Hosting deploy (_DEPLOY_HOSTING=${_DEPLOY_HOSTING})"
+        fi
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE_NAME}:$COMMIT_SHA
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE_NAME}:latest

@@ -38,6 +38,9 @@ node_modules/
 .stitch/
 npm-debug.log*
 
+# Local Teardown Script (explicitly excluded from GitHub per user request)
+infra/teardown.sh
+
 # OS, Archives & Editor Artifacts
 *.zip
 .DS_Store

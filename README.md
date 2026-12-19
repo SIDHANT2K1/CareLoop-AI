@@ -137,6 +137,23 @@ cd backend
 - **Storage:** Cloud Storage `gs://careloop-ai-518208-careloop-docs-8f4a2c` (UBLA, Public Access Prevention, 7-day soft delete)
 - **Runtime Identity:** `careloop-api-sa@careloop-ai-518208.iam.gserviceaccount.com` (least privilege; `ALLOW_DEMO_AUTH=false`)
 - **Budget Alert:** `$5.00 USD/month` cap (`50%`, `90%`, `100%`, `100% forecasted`)
+- **Monitoring & Alerts:** Email channel `CareLoop Ops Email` (`sidhantthakur2001@gmail.com`) + Cloud Run `5xx` Error Surge & `p95 > 5s` Latency alerts.
+
+---
+
+## GitHub-Triggered CI/CD Pipeline (`cloudbuild.yaml`, Phase 6)
+
+Pushing to `main` on `https://github.com/SIDHANT2K1/CareLoop-AI.git` runs [cloudbuild.yaml](cloudbuild.yaml):
+1. Runs all **18 API/RBAC/Workflow tests** + **18-case Gemini & Prompt-Injection Safety Eval** (`pytest`).
+2. Builds and pushes `asia-south1-docker.pkg.dev/$PROJECT_ID/careloop-repo/careloop-api:$COMMIT_SHA` & `:latest`.
+3. Deploys the new revision to **Cloud Run (`careloop-api`, `asia-south1`)** with `careloop-api-sa` and Secret Manager secrets.
+4. Builds the **Angular 19 PWA** (`npm ci && npm run build`) and deploys to **Firebase Hosting** (`_DEPLOY_HOSTING=true`).
+
+### One-Time GitHub Connection in Google Cloud Console
+1. Open **Cloud Build → Triggers (`asia-south1`)**: `https://console.cloud.google.com/cloud-build/triggers;region=asia-south1?project=careloop-ai-518208`
+2. Click **Create trigger** → **Connect new repository** → select **GitHub (Cloud Build GitHub App)** → authorize `SIDHANT2K1/CareLoop-AI`.
+3. Set Event: **Push to a branch** (`^main$`), Configuration: **Cloud Build configuration file (`cloudbuild.yaml`)**, Service account: `careloop-build-sa@careloop-ai-518208.iam.gserviceaccount.com` → **Create**.
+*(To let Cloud Build also deploy Firebase Hosting automatically, grant `roles/firebasehosting.admin` to `careloop-build-sa@careloop-ai-518208.iam.gserviceaccount.com`, or set `_DEPLOY_HOSTING=false` on the trigger to deploy backend-only.)*
 
 ### Attach Optional Keys Later (`GEMINI_API_KEY` & Google SSO)
 ```powershell
