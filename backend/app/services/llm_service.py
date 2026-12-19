@@ -70,31 +70,42 @@ class LLMService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.model = settings.gemini_model or "gemini-4-hydrogen"
-        self._client = None
-        if settings.gemini_api_key:
-            try:
-                from google import genai
+        self._client = self._build_genai_client(settings.gemini_api_key)
 
-                self._client = genai.Client(api_key=settings.gemini_api_key)
-            except Exception as exc:  # pragma: no cover
-                logger.warning("Failed to initialize google-genai client: %s", exc)
+    @staticmethod
+    def _build_genai_client(api_key: str) -> Any:
+        cleaned = (api_key or "").strip()
+        if not cleaned:
+            return None
+        try:
+            from google import genai
+            from google.genai import types
+
+            return genai.Client(
+                api_key=cleaned,
+                http_options=types.HttpOptions(
+                    timeout=15_000,
+                    retry_options=types.HttpRetryOptions(
+                        attempts=2,
+                        initial_delay=1.0,
+                        max_delay=2.0,
+                    ),
+                ),
+            )
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Failed to initialize google-genai client: %s", exc)
+            return None
 
     @property
     def is_live(self) -> bool:
         return self._client is not None
 
     def update_runtime_api_key(self, api_key: str) -> bool:
-        cleaned = (api_key or "").strip()
-        if not cleaned:
+        client = self._build_genai_client(api_key)
+        if client is None:
             return False
-        try:
-            from google import genai
-
-            self._client = genai.Client(api_key=cleaned)
-            return True
-        except Exception as exc:
-            logger.warning("Failed to set runtime Gemini API key: %s", exc)
-            return False
+        self._client = client
+        return True
 
     # ------------------------------------------------------------------
     # Gemini Call #1: Longitudinal Context + Draft SOAP + is_urgent Triage
