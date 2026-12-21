@@ -49,6 +49,9 @@ class Settings(BaseModel):
     allow_demo_auth: bool = Field(
         default_factory=lambda: os.getenv("ALLOW_DEMO_AUTH", "true").lower() in ("1", "true", "yes")
     )
+    seed_demo_data: bool = Field(
+        default_factory=lambda: os.getenv("SEED_DEMO_DATA", "true").lower() in ("1", "true", "yes")
+    )
 
     # Google Workspace OAuth (Docs, Calendar, Gmail)
     google_oauth_client_id: str = Field(

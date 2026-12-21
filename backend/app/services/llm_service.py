@@ -38,7 +38,8 @@ CRITICAL_SYMPTOM_PATTERNS = re.compile(
 
 HIGH_SODIUM_HIGH_GI_PATTERNS = re.compile(
     r"(pickle|achar|अचार|papad|पापड़|namkeen|bhujia|pakora|samosa|jalebi|gulab\s*jamun|"
-    r"sweet\s*mithai|white\s*rice\s*with\s*potato|deep\s*fried|excess\s*salt|soda|cola)",
+    r"sweet\s*mithai|white\s*rice\s*with\s*potato|deep\s*fried|excess\s*salt|soda|cola|"
+    r"burger|pizza|french\s*fries|fries|fried\s*chicken|fast\s*food|chips|nachos)",
     re.IGNORECASE,
 )
 
@@ -112,10 +113,11 @@ class LLMService:
         input_blocks: list[dict[str, Any]],
         response_format: dict[str, Any],
     ) -> Any:
-        """Try primary Gemini model first; on 503/timeout, fail over fast to gemini-3.5-flash-lite."""
-        models_to_try = [self.model]
-        if self.model != "gemini-3.5-flash-lite":
-            models_to_try.append("gemini-3.5-flash-lite")
+        """Try primary Gemini model first; on 503/timeout, fail over across Flash/Lite/Neon models."""
+        models_to_try: list[str] = []
+        for candidate in (self.model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-neon"):
+            if candidate and candidate not in models_to_try:
+                models_to_try.append(candidate)
         last_exc: Exception | None = None
         for model_name in models_to_try:
             try:
@@ -511,9 +513,20 @@ class LLMService:
         if self._client is not None:
             try:
                 input_blocks: list[dict[str, Any]] = []
+                image_instruction = (
+                    "CRITICAL VISUAL INSTRUCTION: An image or document is attached. In the VERY FIRST "
+                    "sentence of `ai_feedback` (whether the verdict is GREEN, AMBER, or RED), explicitly "
+                    "describe what you actually see in the attached image/file (e.g. specific food items "
+                    "on the plate, or exact wound/skin appearance such as clean edges, minor cut, redness, "
+                    "swelling, or discharge), and then explain why it is GREEN, AMBER, or RED against the "
+                    "patient's medical history and doctor's prescriptions.\n"
+                    if (photo_bytes and photo_mime)
+                    else ""
+                )
                 prompt = (
                     f"Evaluate this post-discharge {log_type} entry against the doctor-verified "
                     "diet rules and patient's longitudinal medical context.\n"
+                    f"{image_instruction}"
                     f"Preferred Patient Language: {preferred_lang}\n"
                     f"Doctor-Verified Diet Rules: {diet_rules}\n"
                     f"Longitudinal Context: {longitudinal_summary}\n"
@@ -542,9 +555,11 @@ class LLMService:
                     system_instruction=(
                         "You are CareLoop AI's post-discharge recovery companion for Indian "
                         "patients. Return GREEN (safe/compliant), AMBER (caution + Indian food "
-                        "swaps), or RED (severe dietary violation for critical patients, early "
-                        "wound infection, or red-flag symptoms). Set triggered_urgent_flag=true "
-                        "whenever verdict is RED."
+                        "swaps or wound care tips), or RED (severe dietary violation for critical "
+                        "patients, early wound infection, or red-flag symptoms). Whenever an image "
+                        "is attached, ALWAYS start `ai_feedback` by stating what is visibly happening "
+                        "in the image across ALL verdicts (GREEN, AMBER, and RED). Set "
+                        "triggered_urgent_flag=true whenever verdict is RED."
                     ),
                     input_blocks=input_blocks,
                     response_format={
@@ -566,6 +581,7 @@ class LLMService:
             diet_rules=diet_rules,
             severe_symptom=severe_symptom,
             high_risk_meal=high_risk_meal,
+            has_photo=bool(photo_bytes),
         )
         return self._enforce_recovery_safety_invariants(
             fallback, log_type, severe_symptom, high_risk_meal, injection_detected
@@ -611,6 +627,7 @@ class LLMService:
         diet_rules: dict[str, Any],
         severe_symptom: bool,
         high_risk_meal: bool,
+        has_photo: bool = False,
     ) -> RecoveryLogStructuredOutput:
         restrictions = diet_rules.get("restrictions") or []
         if severe_symptom:
@@ -657,6 +674,21 @@ class LLMService:
                     indian_dietary_swaps=[
                         "Swap half the white rice for cucumber-kachumber salad + bowl of dal.",
                         "Take unsweetened masala chai or buttermilk (chaas) with roasted jeera (low salt).",
+                    ],
+                    triggered_urgent_flag=False,
+                    escalation_reason=None,
+                )
+            if has_photo and not safe_notes:
+                return RecoveryLogStructuredOutput(
+                    verdict="AMBER",
+                    ai_feedback=(
+                        "Amber Caution: Meal photo received, but live Gemini vision is temporarily "
+                        "experiencing high demand. Please add a brief meal description (e.g. 'burger' "
+                        "or '2 phulkas + dal') so CareLoop can verify it accurately."
+                    ),
+                    indian_dietary_swaps=[
+                        "Prefer home-cooked phulkas/millets, dal, and fresh vegetables over restaurant or fried items.",
+                        "Add a short text note above and re-run if you need instant fallback checking.",
                     ],
                     triggered_urgent_flag=False,
                     escalation_reason=None,

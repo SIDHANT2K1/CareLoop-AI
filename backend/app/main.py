@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
@@ -52,8 +52,14 @@ logger = logging.getLogger("careloop.api")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     repo = get_repository()
-    seed_demo_data(repo)
-    logger.info("CareLoop AI initialized (backend=%s)", get_settings().data_backend)
+    settings = get_settings()
+    if settings.seed_demo_data:
+        seed_demo_data(repo)
+    logger.info(
+        "CareLoop AI initialized (backend=%s, seed_demo_data=%s)",
+        settings.data_backend,
+        settings.seed_demo_data,
+    )
     yield
 
 
@@ -314,7 +320,7 @@ def register_with_password(
                 {
                     "age_sex": body.age_sex.strip() or "Adult",
                     "uhid": f"CL-2026-{pat_id[-4:].upper()}",
-                    "visit_slot": "New Registration",
+                    "visit_slot": datetime.now(_IST_TZ).strftime("%d %b • %I:%M %p"),
                     "room_group": "VISIT_ROOM",
                     "wait_minutes": 1,
                     "conditions": [],
@@ -454,7 +460,7 @@ def login_with_google_sso(
                     "chronic_profile": {
                         "age_sex": "Adult",
                         "uhid": f"CL-2026-{user_id[-4:].upper()}",
-                        "visit_slot": "Google SSO Sign-In",
+                        "visit_slot": datetime.now(_IST_TZ).strftime("%d %b • %I:%M %p"),
                         "room_group": "VISIT_ROOM",
                         "wait_minutes": 1,
                         "conditions": [],
@@ -543,6 +549,111 @@ def _resolve_patient_episodes(
     )
 
 
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_today_str() -> str:
+    return datetime.now(_IST_TZ).strftime("%Y-%m-%d")
+
+
+def _expand_expected_med_slots(prescriptions: list[dict[str, Any]]) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    for rx in prescriptions:
+        if not rx.get("is_verified"):
+            continue
+        for m in rx.get("digitized_items") or []:
+            name = str(m.get("medicine_name") or "").strip()
+            dose = str(m.get("dose") or "").strip()
+            freq = str(m.get("frequency") or "").upper()
+            if not name:
+                continue
+            if "BD" in freq:
+                slots = ["MORNING", "NIGHT"]
+            elif "TDS" in freq:
+                slots = ["MORNING", "AFTERNOON", "NIGHT"]
+            elif "HS" in freq or "NIGHT" in freq:
+                slots = ["NIGHT"]
+            else:
+                slots = ["MORNING"]
+            for slot in slots:
+                items.append({"medicine_name": name, "dose": dose, "slot": slot})
+    return items
+
+
+def _flush_eod_medication_logs(
+    repo: Any,
+    episode: dict[str, Any],
+    force_date: str | None = None,
+) -> dict[str, Any]:
+    """
+    Keep Daily Medication Timeline scoped to today's IST date (auto-resetting at midnight)
+    and automatically write one end-of-day summary entry per completed day into
+    recovery_logs with per-medication Taken/Missed status.
+    """
+    ep_id = episode["id"]
+    today_ist = _ist_today_str()
+    diet_rules = dict(episode.get("diet_rules") or {})
+    by_date: dict[str, dict[str, bool]] = {
+        str(k): dict(v or {})
+        for k, v in (diet_rules.get("medication_checks_by_date") or {}).items()
+    }
+    legacy_checks = dict(diet_rules.get("medication_checks") or {})
+    if legacy_checks and today_ist not in by_date:
+        by_date[today_ist] = legacy_checks
+
+    logged_dates = set(diet_rules.get("medication_eod_logged_dates") or [])
+    dates_to_flush = sorted(d for d in by_date.keys() if d < today_ist and d not in logged_dates)
+    if force_date and force_date not in dates_to_flush:
+        dates_to_flush.append(force_date)
+
+    changed = False
+    if dates_to_flush:
+        expected = _expand_expected_med_slots(repo.list_prescriptions(ep_id))
+        for d_str in dates_to_flush:
+            day_checks = by_date.get(d_str, {})
+            lines: list[str] = []
+            taken_count = 0
+            for item in expected:
+                key = f"{item['medicine_name']}|{item['slot']}"
+                taken = bool(day_checks.get(key))
+                if taken:
+                    taken_count += 1
+                marker = "✓ Taken" if taken else "✗ Missed"
+                lines.append(f"{marker} — {item['medicine_name']} {item['dose']} ({item['slot']})")
+            total = len(expected)
+            verdict = "GREEN" if (total > 0 and taken_count == total) else ("AMBER" if taken_count > 0 else "RED")
+            feedback = (
+                f"End-of-Day Medication Summary ({d_str}): {taken_count} / {total} doses taken.\n"
+                + ("\n".join(lines) if lines else "No verified medications scheduled.")
+            )
+            repo.add_recovery_log(
+                {
+                    "id": f"eod-{ep_id}-{d_str}" if d_str != today_ist else None,
+                    "episode_id": ep_id,
+                    "log_type": "MEDICATION_EOD",
+                    "verdict": verdict,
+                    "ai_feedback": feedback,
+                    "triggered_urgent_flag": False,
+                }
+            )
+            if d_str != today_ist:
+                logged_dates.add(d_str)
+            changed = True
+
+    today_checks = by_date.get(today_ist, {})
+    if (
+        changed
+        or diet_rules.get("medication_checks_date") != today_ist
+        or diet_rules.get("medication_checks") != today_checks
+    ):
+        diet_rules["medication_checks_by_date"] = by_date
+        diet_rules["medication_eod_logged_dates"] = sorted(logged_dates)
+        diet_rules["medication_checks_date"] = today_ist
+        diet_rules["medication_checks"] = today_checks
+        return repo.create_or_update_episode({"id": ep_id, "diet_rules": diet_rules})
+    return episode
+
+
 def _build_patient_longitudinal_history(repo: Any, patient_id: str) -> dict[str, Any]:
     """
     Build complete cross-doctor Longitudinal History & Recovery Logs for a patient.
@@ -559,6 +670,8 @@ def _build_patient_longitudinal_history(repo: Any, patient_id: str) -> dict[str,
     verified_visits: list[dict[str, Any]] = []
 
     for ep in patient_eps:
+        if ep.get("status") in ("ACTIVE_RECOVERY", "DOCTOR_VERIFIED"):
+            ep = _flush_eod_medication_logs(repo, ep)
         doc = doctors_map.get(ep.get("doctor_id") or "") or {
             "full_name": "Dr. Ananya Sharma, MD",
             "specialty": "Internal Medicine",
@@ -678,23 +791,25 @@ async def submit_patient_intake(
             detail="Provide either a recorded voice audio note or written symptom notes.",
         )
     existing_patient = repo.get_patient(patient_id)
+    merged_chronic = dict((existing_patient or {}).get("chronic_profile") or {})
+    if not merged_chronic.get("visit_slot") or merged_chronic.get("visit_slot") in (
+        "Google SSO Sign-In",
+        "New Registration",
+    ):
+        merged_chronic["visit_slot"] = datetime.now(_IST_TZ).strftime("%d %b • %I:%M %p")
+    merged_chronic.setdefault("age_sex", "Adult")
+    merged_chronic.setdefault("uhid", f"CL-2026-{patient_id[-4:].upper()}")
+    merged_chronic.setdefault("room_group", "VISIT_ROOM")
+    merged_chronic.setdefault("wait_minutes", 1)
+    merged_chronic.setdefault("conditions", [])
+
     patient = repo.upsert_patient(
         {
             "id": patient_id,
             "full_name": full_name.strip(),
             "preferred_lang": preferred_lang.strip().lower()[:16],
             "phone_or_email": phone_or_email.strip(),
-            "chronic_profile": (existing_patient or {}).get(
-                "chronic_profile",
-                {
-                    "age_sex": "Adult",
-                    "uhid": f"CL-2026-{patient_id[-4:].upper()}",
-                    "visit_slot": datetime.now(timezone.utc).strftime("%d %b • %I:%M %p"),
-                    "room_group": "VISIT_ROOM",
-                    "wait_minutes": 1,
-                    "conditions": [],
-                },
-            ),
+            "chronic_profile": merged_chronic,
         }
     )
 
@@ -920,8 +1035,11 @@ def list_doctor_episodes(
         )
 
     if time_filter == "today":
+        today_slot_prefix = datetime.now(_IST_TZ).strftime("%d %b")
         unified_items = [
-            i for i in unified_items if "18 Dec" in i["visit_slot"] or "Today" in i["visit_slot"]
+            i
+            for i in unified_items
+            if today_slot_prefix in i["visit_slot"] or "18 Dec" in i["visit_slot"] or "Today" in i["visit_slot"]
         ] or unified_items
 
     if sort_by == "triage_urgency":
@@ -1436,6 +1554,7 @@ def get_patient_recovery_portal(
         }
 
     # Returning patient WITH a verified CareLoop plan -> keep last verified plan ACTIVE!
+    active_ep = _flush_eod_medication_logs(repo, active_ep)
     doctor = repo.get_doctor(active_ep.get("doctor_id") or "doc-ananya-001") or {
         "full_name": "Dr. Ananya Sharma, MD",
         "clinic_name": "CareLoop OPD",
@@ -1545,12 +1664,48 @@ def check_medication_dose(
             detail="Medication checklist is locked until Doctor Verification completes.",
         )
 
-    diet_rules = dict(episode.get("diet_rules") or {})
-    checks = dict(diet_rules.get("medication_checks") or {})
-    checks[f"{body.medicine_name}|{body.slot}"] = body.taken
-    diet_rules["medication_checks"] = checks
-    updated = repo.create_or_update_episode({"id": episode_id, "diet_rules": diet_rules})
-    return {"episode_id": episode_id, "medication_checks": updated["diet_rules"]["medication_checks"]}
+    active_ep = _flush_eod_medication_logs(repo, episode)
+    today_ist = _ist_today_str()
+    diet_rules = dict(active_ep.get("diet_rules") or {})
+    by_date = {
+        str(k): dict(v or {})
+        for k, v in (diet_rules.get("medication_checks_by_date") or {}).items()
+    }
+    today_checks = dict(by_date.get(today_ist) or {})
+    today_checks[f"{body.medicine_name}|{body.slot}"] = body.taken
+    by_date[today_ist] = today_checks
+    diet_rules["medication_checks_by_date"] = by_date
+    diet_rules["medication_checks_date"] = today_ist
+    diet_rules["medication_checks"] = today_checks
+    updated = repo.create_or_update_episode({"id": active_ep["id"], "diet_rules": diet_rules})
+    return {
+        "episode_id": active_ep["id"],
+        "date": today_ist,
+        "medication_checks": updated["diet_rules"]["medication_checks"],
+    }
+
+
+@app.post("/api/v1/patient/episodes/{episode_id}/medications/log-eod")
+def log_medication_eod_summary(
+    episode_id: str,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    repo: Any = Depends(get_repository),
+) -> dict[str, Any]:
+    """Flush today's medication adherence status into Longitudinal History & Recovery Logs."""
+    episode = repo.get_episode(episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="Care episode not found.")
+    require_patient_owner(principal, episode["patient_id"])
+    soap = repo.get_soap_note(episode["id"])
+    if episode["status"] not in ("ACTIVE_RECOVERY", "DOCTOR_VERIFIED") or not (soap and soap.get("is_doctor_verified")):
+        active_ep, _ = _resolve_patient_episodes(repo, episode["patient_id"])
+        if not active_ep:
+            raise HTTPException(status_code=403, detail="Medication checklist is locked until Doctor Verification completes.")
+        episode = active_ep
+    today_ist = _ist_today_str()
+    _flush_eod_medication_logs(repo, episode, force_date=today_ist)
+    logs = [l for l in repo.list_recovery_logs(episode["id"]) if l.get("log_type") == "MEDICATION_EOD"]
+    return {"episode_id": episode["id"], "date": today_ist, "eod_log": logs[0] if logs else None}
 
 
 @app.post("/api/v1/recovery-logs", status_code=status.HTTP_201_CREATED)
@@ -1606,13 +1761,43 @@ async def create_recovery_log(
 
     patient = repo.get_patient(episode["patient_id"]) or {"preferred_lang": "en"}
     snapshot = repo.get_context_snapshot(episode_id) or {}
+    history = _build_patient_longitudinal_history(repo, episode["patient_id"])
+    past_docs = repo.list_medical_documents(episode["patient_id"])
+    patient_eps = [e for e in repo.list_episodes() if e["patient_id"] == episode["patient_id"]]
+    all_past_rxs: list[dict[str, Any]] = []
+    for pe in patient_eps:
+        for rx in repo.list_prescriptions(pe["id"]):
+            if rx.get("is_verified") or pe["id"] == episode_id:
+                all_past_rxs.append(
+                    {
+                        "episode_id": pe["id"],
+                        "is_verified": bool(rx.get("is_verified")),
+                        "diet_restrictions": rx.get("diet_restrictions") or [],
+                        "medications": rx.get("digitized_items") or [],
+                    }
+                )
+
+    enriched_context = {
+        **(snapshot.get("longitudinal_summary") or {}),
+        "patient_chronic_profile": patient.get("chronic_profile") or {},
+        "past_medical_documents": [
+            {
+                "doc_type": d.get("doc_type"),
+                "metadata": d.get("extracted_metadata") or {},
+                "uploaded_at": d.get("uploaded_at"),
+            }
+            for d in past_docs[:10]
+        ],
+        "doctor_prescriptions_history": all_past_rxs,
+        "past_verified_visits": history.get("verified_visits") or [],
+    }
 
     eval_out = llm.evaluate_recovery_log(
         log_type=norm_type,
         patient_notes=notes,
         preferred_lang=patient.get("preferred_lang", "en"),
         diet_rules=episode.get("diet_rules") or {},
-        longitudinal_summary=snapshot.get("longitudinal_summary") or {},
+        longitudinal_summary=enriched_context,
         photo_bytes=photo_bytes,
         photo_mime=photo_mime,
     )

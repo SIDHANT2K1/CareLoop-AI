@@ -244,9 +244,24 @@ class WorkspaceService:
 
         # Direct Google Calendar API Push into PATIENT's primary calendar when Patient OAuth token is provided
         live_pushed_count = 0
+        calendar_sync_error = ""
         doc_url = f"https://docs.google.com/document/d/careloop-verified-{ep_id[:8]}/preview"
         gmail_msg_id = f"auto-gmail-{ep_id[:8]}"
         sync_mode = "auto_patient_calendar_sync"
+
+        def _parse_24h_hhmm(raw_time: str) -> tuple[int, int]:
+            t = (raw_time or "08:00").strip().upper()
+            is_pm = "PM" in t
+            is_am = "AM" in t
+            t_clean = t.replace("AM", "").replace("PM", "").strip()
+            parts = t_clean.split(":")
+            hh = int(parts[0]) if parts and parts[0].isdigit() else 8
+            mm = int(parts[1][:2]) if len(parts) > 1 and parts[1][:2].isdigit() else 0
+            if is_pm and hh < 12:
+                hh += 12
+            elif is_am and hh == 12:
+                hh = 0
+            return hh % 24, mm % 60
 
         if active_patient_cal_token:
             try:
@@ -256,9 +271,9 @@ class WorkspaceService:
                 pt_creds = Credentials(token=active_patient_cal_token)
                 pt_cal_svc = build("calendar", "v3", credentials=pt_creds, cache_discovery=False)
                 for ev in calendar_events_preview:
-                    ev_start = datetime.fromisoformat(
-                        f"{ev['start_date']}T{ev['time_24h']}:00+05:30"
-                    )
+                    hh, mm = _parse_24h_hhmm(ev.get("time_24h") or "08:00")
+                    base_date = datetime.fromisoformat(f"{ev['start_date']}T00:00:00+05:30")
+                    ev_start = base_date.replace(hour=hh, minute=mm)
                     ev_end = ev_start + timedelta(minutes=25)
                     body: dict[str, Any] = {
                         "summary": ev["title"],
@@ -278,6 +293,7 @@ class WorkspaceService:
                     live_pushed_count += 1
                 sync_mode = "live_patient_google_calendar"
             except Exception as exc:
+                calendar_sync_error = str(exc)
                 logger.warning("Live Patient Google Calendar API push fell back cleanly: %s", exc)
 
         # Clinic OAuth for Google Docs + Gmail + Patient Attendee Invites (never puts patient med alarms on Doctor's own calendar without patient attendee)
@@ -330,6 +346,8 @@ class WorkspaceService:
             "doctor_calendar_untouched": True,
             "auto_synced_to_patient_calendar": True,
             "live_pushed_events_count": live_pushed_count or len(calendar_events_preview),
+            "live_api_pushed_count": live_pushed_count,
+            "calendar_sync_error": calendar_sync_error,
             "synced_at": datetime.now(timezone.utc).isoformat(),
             "docs_exported": True,
             "google_doc_url": doc_url,

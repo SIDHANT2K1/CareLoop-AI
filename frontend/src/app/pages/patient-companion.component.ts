@@ -553,15 +553,26 @@ import { CareLoopApiService } from '../services/careloop-api.service';
 
               <!-- Daily Medication Timeline -->
               <article class="rounded-md bg-white border border-light-outline-variant p-gutter-lg shadow-sm flex flex-col gap-gutter-md">
-                <header class="flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant">
+                <header class="flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant gap-2">
                   <div>
                     <h2 class="font-headline text-title-md text-light-on-surface">Daily Medication Timeline</h2>
-                    <p class="font-body text-body-sm text-light-on-surface-variant">आज की दवाइयाँ और डॉक्टर के निर्देश</p>
+                    <p class="font-body text-body-sm text-light-on-surface-variant">आज की दवाइयाँ • Resets daily at midnight (IST) &amp; logs end-of-day status</p>
                   </div>
-                  <span class="px-gutter-sm py-gutter-xs rounded-full bg-brand-teal-tint text-on-brand-teal-tint font-mono text-mono-sm">
-                    {{ completedMedCount() }} / {{ medTimeline().length }} Done
-                  </span>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <span class="px-gutter-sm py-gutter-xs rounded-full bg-brand-teal-tint text-on-brand-teal-tint font-mono text-mono-sm">
+                      {{ completedMedCount() }} / {{ medTimeline().length }} Done
+                    </span>
+                    <button
+                      type="button"
+                      [disabled]="loggingEod()"
+                      (click)="logTodayMedEod()"
+                      class="px-2.5 py-1 rounded border border-light-outline-variant bg-light-surface-container-low hover:bg-brand-teal-tint font-label text-xs text-light-on-surface cursor-pointer"
+                    >
+                      {{ loggingEod() ? 'Logging...' : 'Log EOD Status' }}
+                    </button>
+                  </div>
                 </header>
+                <p *ngIf="eodLogMsg()" class="text-xs text-verified font-label">{{ eodLogMsg() }}</p>
 
                 <div class="flex flex-col gap-gutter-sm">
                   <label
@@ -900,6 +911,8 @@ export class PatientCompanionComponent implements OnInit, OnDestroy {
   readonly patientRxMsg = signal('');
 
   readonly submittingCheckIn = signal(false);
+  readonly loggingEod = signal(false);
+  readonly eodLogMsg = signal('');
   readonly checkInSuccessMsg = signal('');
   checkInDoctorId = 'doc-ananya-001';
   checkInType: 'CLINIC_CHECKIN' | 'PLAN_REVIEW' = 'CLINIC_CHECKIN';
@@ -1310,16 +1323,107 @@ export class PatientCompanionComponent implements OnInit, OnDestroy {
   triggerDirectCalendarSync(): void {
     this.syncingCalendar.set(true);
     this.calendarSyncMsg.set('');
-    const email = this.portal()?.patient?.phone_or_email || this.api.currentUser()?.email;
+    const email = this.portal()?.patient?.phone_or_email || this.api.currentUser()?.email || '';
+
+    if (this.patientCalendarOAuthToken.trim()) {
+      this.executeDirectCalendarSync(email);
+      return;
+    }
+
+    this.api.getGoogleSsoConfig().subscribe({
+      next: (cfg) => {
+        if (!cfg?.enabled || !cfg?.client_id) {
+          this.syncingCalendar.set(false);
+          this.calendarSyncMsg.set(
+            'Google OAuth Client ID is not configured. Use "Import All (.ics)" or paste an OAuth token.'
+          );
+          return;
+        }
+        this.requestGoogleCalendarTokenAndSync(cfg.client_id, email);
+      },
+      error: () => {
+        this.syncingCalendar.set(false);
+        this.calendarSyncMsg.set('Unable to load Google OAuth configuration.');
+      }
+    });
+  }
+
+  private requestGoogleCalendarTokenAndSync(clientId: string, email: string): void {
+    const win = window as any;
+    const launchTokenClient = () => {
+      try {
+        if (!win.google?.accounts?.oauth2?.initTokenClient) {
+          this.syncingCalendar.set(false);
+          this.calendarSyncMsg.set('Google OAuth2 library not ready. Please try again.');
+          return;
+        }
+        const tokenClient = win.google.accounts.oauth2.initTokenClient({
+          client_id: clientId,
+          scope: 'https://www.googleapis.com/auth/calendar.events',
+          hint: email.includes('@') ? email : undefined,
+          callback: (tokenResp: any) => {
+            if (tokenResp?.access_token) {
+              this.patientCalendarOAuthToken = tokenResp.access_token;
+              this.executeDirectCalendarSync(email);
+            } else {
+              this.syncingCalendar.set(false);
+              this.calendarSyncMsg.set(
+                tokenResp?.error_description || tokenResp?.error || 'Google Calendar permission was not granted.'
+              );
+            }
+          }
+        });
+        tokenClient.requestAccessToken({ prompt: 'consent' });
+      } catch (e: any) {
+        this.syncingCalendar.set(false);
+        this.calendarSyncMsg.set(e?.message || 'Could not open Google Calendar authorization popup.');
+      }
+    };
+
+    if (win.google?.accounts?.oauth2?.initTokenClient) {
+      launchTokenClient();
+      return;
+    }
+
+    const existing = document.getElementById('google-gis-sdk') as HTMLScriptElement | null;
+    if (existing) {
+      existing.addEventListener('load', launchTokenClient, { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.id = 'google-gis-sdk';
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = launchTokenClient;
+    script.onerror = () => {
+      this.syncingCalendar.set(false);
+      this.calendarSyncMsg.set('Failed to load Google Identity Services script.');
+    };
+    document.head.appendChild(script);
+  }
+
+  private executeDirectCalendarSync(email: string): void {
     this.api
       .autoSyncPatientCalendar(this.activePlanEpisodeId, email, this.patientCalendarOAuthToken || undefined)
       .subscribe({
         next: (res) => {
           this.syncingCalendar.set(false);
-          const count = res.workspace_sync?.live_pushed_events_count || 0;
-          this.calendarSyncMsg.set(
-            `✓ Automatically synced ${count} schedule blocks directly to your Patient Calendar (${email})!`
-          );
+          const ws = res.workspace_sync;
+          if (ws?.calendar_sync_error) {
+            this.calendarSyncMsg.set(`Google Calendar API error: ${ws.calendar_sync_error}`);
+            return;
+          }
+          const liveCount = ws?.live_api_pushed_count ?? 0;
+          if (ws?.mode === 'live_patient_google_calendar' && liveCount > 0) {
+            this.calendarSyncMsg.set(
+              `✓ Pushed ${liveCount} schedule blocks directly to your Google Calendar (${email})!`
+            );
+          } else {
+            this.calendarSyncMsg.set(
+              `Prepared ${ws?.live_pushed_events_count || 0} schedule blocks. Grant Calendar permission or use Import All (.ics).`
+            );
+          }
           this.loadPortal();
         },
         error: (err) => {
@@ -1348,6 +1452,22 @@ export class PatientCompanionComponent implements OnInit, OnDestroy {
     const checked = (event.target as HTMLInputElement).checked;
     this.api.checkMedicationDose(this.activePlanEpisodeId, medName, slot, checked).subscribe({
       next: () => this.loadPortal()
+    });
+  }
+
+  logTodayMedEod(): void {
+    this.loggingEod.set(true);
+    this.eodLogMsg.set('');
+    this.api.logMedicationEodSummary(this.activePlanEpisodeId).subscribe({
+      next: () => {
+        this.loggingEod.set(false);
+        this.eodLogMsg.set('✓ End-of-day medication status logged to Longitudinal History & Recovery Logs.');
+        this.loadPortal();
+      },
+      error: (err) => {
+        this.loggingEod.set(false);
+        this.eodLogMsg.set(err?.error?.detail || 'Could not log EOD summary.');
+      }
     });
   }
 

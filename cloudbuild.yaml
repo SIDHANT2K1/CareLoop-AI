@@ -6,7 +6,7 @@ substitutions:
   _AR_REPO: careloop-repo
   _SERVICE_NAME: careloop-api
   _API_SA_NAME: careloop-api-sa
-  _GCS_BUCKET: careloop-ai-518208-careloop-docs-8f4a2c
+  _GCS_BUCKET: careloop-ai-518208-careloop-docs-free
   _DEPLOY_HOSTING: "true"
 
 options:
@@ -65,7 +65,7 @@ steps:
       - --cpu=1
       - --port=8080
       - --no-invoker-iam-check
-      - --set-env-vars=^;^APP_ENV=production;DATA_BACKEND=firestore;STORAGE_BACKEND=gcs;ALLOW_DEMO_AUTH=false;GCP_PROJECT_ID=$PROJECT_ID;GCP_REGION=${_REGION};FIRESTORE_DATABASE=(default);FIREBASE_PROJECT_ID=$PROJECT_ID;GCS_BUCKET_NAME=${_GCS_BUCKET};GEMINI_MODEL=gemini-4-hydrogen;CORS_ORIGINS=https://$PROJECT_ID.web.app,https://$PROJECT_ID.firebaseapp.com
+      - --set-env-vars=^;^APP_ENV=production;DATA_BACKEND=firestore;STORAGE_BACKEND=gcs;ALLOW_DEMO_AUTH=false;SEED_DEMO_DATA=false;GCP_PROJECT_ID=$PROJECT_ID;GCP_REGION=${_REGION};FIRESTORE_DATABASE=(default);FIREBASE_PROJECT_ID=$PROJECT_ID;GCS_BUCKET_NAME=${_GCS_BUCKET};GEMINI_MODEL=gemini-4-hydrogen;CORS_ORIGINS=https://$PROJECT_ID.web.app,https://$PROJECT_ID.firebaseapp.com
       - --update-secrets=SESSION_SECRET=session-secret:latest,GEMINI_API_KEY=gemini-api-key:latest
       - --quiet
 

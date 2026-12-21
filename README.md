@@ -134,7 +134,7 @@ cd backend
 - **FastAPI Backend (Cloud Run, scales to zero):** `https://careloop-api-370402768504.asia-south1.run.app`
 - **Swagger / OpenAPI Docs:** `https://careloop-api-370402768504.asia-south1.run.app/docs`
 - **Database:** Cloud Firestore Native `(default)` in `asia-south1` (`freeTier: true`, `$0.00/mo`)
-- **Storage:** Cloud Storage `gs://careloop-ai-518208-careloop-docs-8f4a2c` (UBLA, Public Access Prevention, 7-day soft delete)
+- **Storage:** Cloud Storage `gs://careloop-ai-518208-careloop-docs-free` (`us-central1` Always Free 5 GB Standard, UBLA, Public Access Prevention, 7-day soft delete)
 - **Runtime Identity:** `careloop-api-sa@careloop-ai-518208.iam.gserviceaccount.com` (least privilege; `ALLOW_DEMO_AUTH=false`)
 - **Budget Alert:** `$5.00 USD/month` cap (`50%`, `90%`, `100%`, `100% forecasted`)
 - **Monitoring & Alerts:** Email channel `CareLoop Ops Email` (`sidhantthakur2001@gmail.com`) + Cloud Run `5xx` Error Surge & `p95 > 5s` Latency alerts.

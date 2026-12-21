@@ -260,6 +260,14 @@ export class CareLoopApiService {
     );
   }
 
+  logMedicationEodSummary(episodeId: string): Observable<any> {
+    return this.http.post(
+      `${this.baseUrl}/api/v1/patient/episodes/${episodeId}/medications/log-eod`,
+      {},
+      { headers: this.buildHeaders() }
+    );
+  }
+
   submitRecoveryLog(
     episodeId: string,
     logType: 'MEAL_CHECK' | 'SYMPTOM' | 'WOUND',
